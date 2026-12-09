@@ -1,0 +1,34 @@
+[0;1;34m# /etc/systemd/system/gelidonya-task1.service[0m
+[Unit]
+Description=Gelidonya Njord Task 1 ROS2 System
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+User=gelidonya_2
+Group=gelidonya_2
+
+WorkingDirectory=/home/gelidonya_2/gelidonya/gelidonya_ws
+
+Environment=HOME=/home/gelidonya_2
+Environment=USER=gelidonya_2
+Environment=LOGNAME=gelidonya_2
+Environment=ROS_DOMAIN_ID=0
+Environment=PYTHONUNBUFFERED=1
+
+ExecStart=/home/gelidonya_2/gelidonya/gelidonya_ws/scripts/start_task1.sh
+
+Restart=on-failure
+RestartSec=5
+
+KillSignal=SIGINT
+KillMode=control-group
+TimeoutStopSec=20
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

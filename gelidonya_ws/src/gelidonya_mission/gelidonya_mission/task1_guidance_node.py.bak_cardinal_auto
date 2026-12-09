@@ -1,0 +1,1409 @@
+import json
+import math
+import statistics
+from collections import deque
+
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+
+from sensor_msgs.msg import NavSatFix
+from std_msgs.msg import Bool, Float32, Float64, String
+from std_srvs.srv import Trigger
+
+from mavros_msgs.msg import GlobalPositionTarget, State
+from mavros_msgs.srv import SetMode
+
+
+EARTH_RADIUS_M = 6378137.0
+
+
+class Task1GuidanceNode(Node):
+
+    def __init__(self):
+        super().__init__('task1_guidance_node')
+
+        # -----------------------------------------------------
+        # Parametreler
+        # -----------------------------------------------------
+        self.declare_parameter('camera_hfov_deg', 110.0)
+
+        self.declare_parameter('safe_clearance_m', 3.0)
+        self.declare_parameter('approach_distance_m', 3.0)
+        self.declare_parameter('exit_distance_m', 5.0)
+
+        self.declare_parameter('minimum_target_distance_m', 1.0)
+        self.declare_parameter('maximum_target_distance_m', 25.0)
+
+        self.declare_parameter('plan_sample_count', 5)
+        self.declare_parameter('input_timeout_sec', 2.5)
+        self.declare_parameter('gps_timeout_sec', 3.0)
+
+        self.declare_parameter('reach_radius_m', 1.5)
+        self.declare_parameter('publish_hz', 5.0)
+
+        # Şimdilik false kalacak.
+        self.declare_parameter('control_enabled', False)
+
+        # Çıkış hedefinden sonra AUTO moduna dön.
+        self.declare_parameter('resume_auto', True)
+
+        # Yeni marker için sistemi tekrar hazırla.
+        self.declare_parameter('rearm_after_sec', 4.0)
+
+        # Guidance yalnız supervisor tarafından izin verildiğinde
+        # gerçek kontrolü devralabilir.
+        self.declare_parameter('require_supervisor_running', True)
+        self.declare_parameter('supervisor_timeout_sec', 2.0)
+
+        # Kritik güvenlik kaybında GUIDED'dan çıkılacak mod.
+        self.declare_parameter('safety_mode', 'HOLD')
+
+        self.camera_hfov_deg = float(
+            self.get_parameter('camera_hfov_deg').value
+        )
+
+        self.safe_clearance_m = float(
+            self.get_parameter('safe_clearance_m').value
+        )
+
+        self.approach_distance_m = float(
+            self.get_parameter('approach_distance_m').value
+        )
+
+        self.exit_distance_m = float(
+            self.get_parameter('exit_distance_m').value
+        )
+
+        self.minimum_target_distance_m = float(
+            self.get_parameter(
+                'minimum_target_distance_m'
+            ).value
+        )
+
+        self.maximum_target_distance_m = float(
+            self.get_parameter(
+                'maximum_target_distance_m'
+            ).value
+        )
+
+        self.plan_sample_count = max(
+            1,
+            int(
+                self.get_parameter(
+                    'plan_sample_count'
+                ).value
+            )
+        )
+
+        self.input_timeout_sec = float(
+            self.get_parameter('input_timeout_sec').value
+        )
+
+        self.gps_timeout_sec = float(
+            self.get_parameter('gps_timeout_sec').value
+        )
+
+        self.reach_radius_m = float(
+            self.get_parameter('reach_radius_m').value
+        )
+
+        self.publish_hz = float(
+            self.get_parameter('publish_hz').value
+        )
+
+        self.control_enabled = bool(
+            self.get_parameter('control_enabled').value
+        )
+
+        self.resume_auto = bool(
+            self.get_parameter('resume_auto').value
+        )
+
+        self.rearm_after_sec = float(
+            self.get_parameter('rearm_after_sec').value
+        )
+
+        self.require_supervisor_running = bool(
+            self.get_parameter(
+                'require_supervisor_running'
+            ).value
+        )
+
+        self.supervisor_timeout_sec = float(
+            self.get_parameter(
+                'supervisor_timeout_sec'
+            ).value
+        )
+
+        self.safety_mode = str(
+            self.get_parameter('safety_mode').value
+        ).strip().upper()
+
+        if not self.safety_mode:
+            self.safety_mode = 'HOLD'
+
+        if self.publish_hz <= 0.0:
+            self.publish_hz = 5.0
+
+        # -----------------------------------------------------
+        # Cardinal yönleri
+        #
+        # north: markerın kuzeyi
+        # east : markerın doğusu
+        # south: markerın güneyi
+        # west : markerın batısı
+        # -----------------------------------------------------
+        self.safe_vectors = {
+            'north': (1.0, 0.0),
+            'east': (0.0, 1.0),
+            'south': (-1.0, 0.0),
+            'west': (0.0, -1.0),
+        }
+
+        # -----------------------------------------------------
+        # Gelen veriler
+        # -----------------------------------------------------
+        self.cardinal_active = False
+        self.cardinal_marker = 'none'
+        self.cardinal_offset_x = 0.0
+        self.target_distance_m = math.nan
+
+        self.gps = None
+        self.heading_deg = math.nan
+        self.fcu_state = State()
+
+        self.supervisor_state = 'UNKNOWN'
+        self.supervisor_stamp = None
+        self.safety_reason = ''
+
+        self.active_stamp = None
+        self.marker_stamp = None
+        self.offset_stamp = None
+        self.distance_stamp = None
+        self.gps_stamp = None
+        self.heading_stamp = None
+        self.fcu_stamp = None
+
+        self.distance_sequence = 0
+        self.last_collected_distance_sequence = -1
+
+        # -----------------------------------------------------
+        # Plan bilgileri
+        # -----------------------------------------------------
+        self.samples = deque(
+            maxlen=self.plan_sample_count
+        )
+
+        self.sample_marker = 'none'
+
+        self.plan_locked = False
+        self.planned_marker = 'none'
+
+        self.marker_position = None
+        self.approach_target = None
+        self.exit_target = None
+        self.current_target = None
+
+        self.phase = 'NONE'
+        self.state = 'STARTING'
+
+        self.guidance_engaged = False
+        self.abort_latched = False
+
+        self.complete_time = None
+        self.cardinal_clear_since = None
+
+        self.mode_request_pending = False
+        self.requested_mode = ''
+        self.last_mode_request_time = -100.0
+
+        # -----------------------------------------------------
+        # Abonelikler
+        # -----------------------------------------------------
+        self.active_sub = self.create_subscription(
+            Bool,
+            '/cardinal/active',
+            self.active_callback,
+            qos_profile_sensor_data
+        )
+
+        self.marker_sub = self.create_subscription(
+            String,
+            '/cardinal/marker',
+            self.marker_callback,
+            qos_profile_sensor_data
+        )
+
+        self.offset_sub = self.create_subscription(
+            Float32,
+            '/cardinal/offset_x',
+            self.offset_callback,
+            qos_profile_sensor_data
+        )
+
+        self.distance_sub = self.create_subscription(
+            Float32,
+            '/target_distance',
+            self.distance_callback,
+            qos_profile_sensor_data
+        )
+
+        self.gps_sub = self.create_subscription(
+            NavSatFix,
+            '/mavros/global_position/global',
+            self.gps_callback,
+            qos_profile_sensor_data
+        )
+
+        self.heading_sub = self.create_subscription(
+            Float64,
+            '/mavros/global_position/compass_hdg',
+            self.heading_callback,
+            qos_profile_sensor_data
+        )
+
+        self.fcu_state_sub = self.create_subscription(
+            State,
+            '/mavros/state',
+            self.fcu_state_callback,
+            qos_profile_sensor_data
+        )
+
+        self.supervisor_sub = self.create_subscription(
+            String,
+            '/task_supervisor/state',
+            self.supervisor_callback,
+            10
+        )
+
+        # -----------------------------------------------------
+        # Guidance çıktıları
+        # -----------------------------------------------------
+        self.state_pub = self.create_publisher(
+            String,
+            '/task1_guidance/state',
+            10
+        )
+
+        self.status_pub = self.create_publisher(
+            String,
+            '/task1_guidance/status',
+            10
+        )
+
+        self.plan_ready_pub = self.create_publisher(
+            Bool,
+            '/task1_guidance/plan_ready',
+            10
+        )
+
+        self.marker_position_pub = self.create_publisher(
+            NavSatFix,
+            '/task1_guidance/marker_position',
+            10
+        )
+
+        self.approach_target_pub = self.create_publisher(
+            NavSatFix,
+            '/task1_guidance/approach_target',
+            10
+        )
+
+        self.exit_target_pub = self.create_publisher(
+            NavSatFix,
+            '/task1_guidance/exit_target',
+            10
+        )
+
+        self.current_target_pub = self.create_publisher(
+            NavSatFix,
+            '/task1_guidance/current_target',
+            10
+        )
+
+        # Gerçek CUAV GUIDED hedefi.
+        # control_enabled=false iken yayınlanmaz.
+        self.global_setpoint_pub = self.create_publisher(
+            GlobalPositionTarget,
+            '/mavros/setpoint_raw/global',
+            10
+        )
+
+        # -----------------------------------------------------
+        # MAVROS servisleri
+        # -----------------------------------------------------
+        self.set_mode_client = self.create_client(
+            SetMode,
+            '/mavros/set_mode'
+        )
+
+        self.reset_service = self.create_service(
+            Trigger,
+            '/task1_guidance/reset',
+            self.reset_callback
+        )
+
+        self.timer = self.create_timer(
+            1.0 / self.publish_hz,
+            self.guidance_loop
+        )
+
+        self.get_logger().info(
+            'Task 1 Guidance Node started.'
+        )
+
+        self.get_logger().info(
+            f'Control enabled: {self.control_enabled}'
+        )
+
+        self.get_logger().info(
+            f'Safe clearance: {self.safe_clearance_m:.2f} m'
+        )
+
+        self.get_logger().info(
+            f'Plan samples: {self.plan_sample_count}'
+        )
+
+        self.get_logger().info(
+            'Supervisor gate: '
+            f'{self.require_supervisor_running}'
+        )
+
+        self.get_logger().info(
+            f'Safety mode: {self.safety_mode}'
+        )
+
+        if not self.control_enabled:
+            self.get_logger().warning(
+                'DRY-RUN MODE: CUAV mode will not be changed '
+                'and no movement command will be sent.'
+            )
+
+    # =========================================================
+    # Callbacklar
+    # =========================================================
+    def active_callback(self, msg):
+        now = self.now_seconds()
+        was_active = self.cardinal_active
+
+        self.cardinal_active = bool(msg.data)
+        self.active_stamp = now
+
+        # Aynı cardinalin tek karelik kaybında tekrar
+        # tetiklenmemesi için kesintisiz kayıp süresini izle.
+        if self.cardinal_active:
+            self.cardinal_clear_since = None
+        elif was_active or self.cardinal_clear_since is None:
+            self.cardinal_clear_since = now
+
+        if not self.cardinal_active and not self.plan_locked:
+            self.clear_samples()
+
+    def marker_callback(self, msg):
+        marker = msg.data.strip().lower()
+        self.marker_stamp = self.now_seconds()
+
+        if (
+            marker != self.cardinal_marker
+            and not self.plan_locked
+        ):
+            self.clear_samples()
+
+        self.cardinal_marker = marker
+
+    def offset_callback(self, msg):
+        self.cardinal_offset_x = float(msg.data)
+        self.offset_stamp = self.now_seconds()
+
+    def distance_callback(self, msg):
+        self.target_distance_m = float(msg.data)
+        self.distance_stamp = self.now_seconds()
+        self.distance_sequence += 1
+
+    def gps_callback(self, msg):
+        self.gps = msg
+        self.gps_stamp = self.now_seconds()
+
+    def heading_callback(self, msg):
+        self.heading_deg = float(msg.data) % 360.0
+        self.heading_stamp = self.now_seconds()
+
+    def fcu_state_callback(self, msg):
+        previous_mode = self.fcu_state.mode
+
+        self.fcu_state = msg
+        self.fcu_stamp = self.now_seconds()
+
+        # Guidance başladıktan sonra operatör MANUAL/HOLD gibi
+        # başka moda geçerse tekrar GUIDED'a zorlamayız.
+        if (
+            self.guidance_engaged
+            and self.phase not in ('COMPLETE', 'NONE')
+            and previous_mode == 'GUIDED'
+            and msg.mode != 'GUIDED'
+        ):
+            self.abort_latched = True
+
+            self.get_logger().warning(
+                f'Manual mode change detected: '
+                f'GUIDED -> {msg.mode}. Guidance aborted.'
+            )
+
+    def supervisor_callback(self, msg):
+        self.supervisor_state = str(
+            msg.data
+        ).strip().upper()
+
+        self.supervisor_stamp = self.now_seconds()
+
+    def supervisor_is_fresh(self):
+        return self.is_fresh(
+            self.supervisor_stamp,
+            self.supervisor_timeout_sec
+        )
+
+    def supervisor_allows_takeover(self):
+        if not self.require_supervisor_running:
+            return True
+
+        if not self.supervisor_is_fresh():
+            return False
+
+        # Guidance başlamadan önce yalnız RUNNING kabul edilir.
+        if not self.guidance_engaged:
+            return self.supervisor_state == 'RUNNING'
+
+        # Guidance'ın kendi AUTO -> GUIDED geçişi supervisor'da
+        # PAUSED görülebilir. Araç hâlâ GUIDED ise bu beklenir.
+        return self.supervisor_state in (
+            'RUNNING',
+            'PAUSED',
+        )
+
+    def trigger_safety_stop(self, reason):
+        first_trigger = not self.abort_latched
+
+        self.abort_latched = True
+        self.safety_reason = str(reason)
+
+        self.set_state(
+            f'SAFETY_STOP_{self.safety_reason}'
+        )
+
+        if first_trigger:
+            self.get_logger().error(
+                f'Guidance safety stop: '
+                f'{self.safety_reason}'
+            )
+
+        # Son GUIDED hedefe ilerlemeyi sürdürmemesi için
+        # mümkünse autopilotu HOLD moduna geçir.
+        if (
+            self.fcu_state.connected
+            and self.fcu_state.mode == 'GUIDED'
+        ):
+            self.request_mode(self.safety_mode)
+
+    # =========================================================
+    # Ana döngü
+    # =========================================================
+    def guidance_loop(self):
+        if not self.plan_locked:
+            input_state = self.check_planning_inputs()
+
+            if input_state is not None:
+                self.set_state(input_state)
+                self.publish_outputs()
+                return
+
+            self.collect_marker_sample()
+            self.publish_outputs()
+            return
+
+        self.handle_locked_plan()
+        self.publish_outputs()
+
+    # =========================================================
+    # Planlama
+    # =========================================================
+    def check_planning_inputs(self):
+        if self.gps is None:
+            return 'WAIT_GPS'
+
+        if not self.is_fresh(
+            self.gps_stamp,
+            self.gps_timeout_sec
+        ):
+            return 'WAIT_GPS'
+
+        if self.gps.status.status < 0:
+            return 'WAIT_GPS_FIX'
+
+        if not math.isfinite(self.gps.latitude):
+            return 'WAIT_GPS_FIX'
+
+        if not math.isfinite(self.gps.longitude):
+            return 'WAIT_GPS_FIX'
+
+        if not self.is_fresh(
+            self.heading_stamp,
+            self.gps_timeout_sec
+        ):
+            return 'WAIT_HEADING'
+
+        if not math.isfinite(self.heading_deg):
+            return 'WAIT_HEADING'
+
+        if not self.is_fresh(
+            self.active_stamp,
+            self.input_timeout_sec
+        ):
+            return 'WAIT_CARDINAL'
+
+        if not self.cardinal_active:
+            return 'SEARCH_MARKER'
+
+        if not self.is_fresh(
+            self.marker_stamp,
+            self.input_timeout_sec
+        ):
+            return 'WAIT_MARKER_CLASS'
+
+        if self.cardinal_marker not in self.safe_vectors:
+            return 'WAIT_CARDINAL_MARKER'
+
+        if not self.is_fresh(
+            self.offset_stamp,
+            self.input_timeout_sec
+        ):
+            return 'WAIT_MARKER_OFFSET'
+
+        if not self.is_fresh(
+            self.distance_stamp,
+            self.input_timeout_sec
+        ):
+            return 'WAIT_TARGET_DISTANCE'
+
+        if not math.isfinite(self.target_distance_m):
+            return 'INVALID_TARGET_DISTANCE'
+
+        if (
+            self.target_distance_m
+            < self.minimum_target_distance_m
+        ):
+            return 'TARGET_TOO_CLOSE'
+
+        if (
+            self.target_distance_m
+            > self.maximum_target_distance_m
+        ):
+            return 'TARGET_TOO_FAR'
+
+        return None
+
+    def collect_marker_sample(self):
+        # Aynı depth mesajını birden fazla örnek olarak kullanma.
+        if (
+            self.distance_sequence
+            == self.last_collected_distance_sequence
+        ):
+            self.set_state('COLLECTING_SAMPLES')
+            return
+
+        self.last_collected_distance_sequence = (
+            self.distance_sequence
+        )
+
+        if self.sample_marker != self.cardinal_marker:
+            self.clear_samples()
+            self.sample_marker = self.cardinal_marker
+
+        # offset_x:
+        # -1.0 = görüntünün tamamen solu
+        #  0.0 = görüntü merkezi
+        # +1.0 = görüntünün tamamen sağı
+        normalized_offset = max(
+            -1.0,
+            min(1.0, self.cardinal_offset_x)
+        )
+
+        camera_angle_offset_deg = (
+            normalized_offset
+            * self.camera_hfov_deg
+            * 0.5
+        )
+
+        marker_bearing_deg = (
+            self.heading_deg
+            + camera_angle_offset_deg
+        ) % 360.0
+
+        marker_bearing_rad = math.radians(
+            marker_bearing_deg
+        )
+
+        marker_north_m = (
+            self.target_distance_m
+            * math.cos(marker_bearing_rad)
+        )
+
+        marker_east_m = (
+            self.target_distance_m
+            * math.sin(marker_bearing_rad)
+        )
+
+        marker_lat, marker_lon = self.offset_gps(
+            self.gps.latitude,
+            self.gps.longitude,
+            marker_north_m,
+            marker_east_m
+        )
+
+        self.samples.append({
+            'latitude': marker_lat,
+            'longitude': marker_lon,
+            'bearing_deg': marker_bearing_deg,
+            'distance_m': self.target_distance_m,
+        })
+
+        self.set_state('COLLECTING_SAMPLES')
+
+        self.get_logger().info(
+            f'Planning sample '
+            f'{len(self.samples)}/{self.plan_sample_count} | '
+            f'Marker: {self.cardinal_marker} | '
+            f'Distance: {self.target_distance_m:.2f} m | '
+            f'Bearing: {marker_bearing_deg:.1f} deg'
+        )
+
+        if len(self.samples) >= self.plan_sample_count:
+            self.lock_plan()
+
+    def lock_plan(self):
+        marker_lat = statistics.median(
+            sample['latitude']
+            for sample in self.samples
+        )
+
+        marker_lon = statistics.median(
+            sample['longitude']
+            for sample in self.samples
+        )
+
+        course_bearing_deg = self.circular_mean_degrees(
+            sample['bearing_deg']
+            for sample in self.samples
+        )
+
+        safe_north, safe_east = self.safe_vectors[
+            self.cardinal_marker
+        ]
+
+        course_rad = math.radians(course_bearing_deg)
+
+        forward_north = math.cos(course_rad)
+        forward_east = math.sin(course_rad)
+
+        # Güvenli yön vektörüne dik iki olası geçiş doğrultusu.
+        tangent_1_north = -safe_east
+        tangent_1_east = safe_north
+
+        tangent_2_north = -tangent_1_north
+        tangent_2_east = -tangent_1_east
+
+        # Aracın mevcut ilerleme yönüne daha yakın olan
+        # geçiş doğrultusunu seç.
+        alignment_1 = (
+            tangent_1_north * forward_north
+            + tangent_1_east * forward_east
+        )
+
+        alignment_2 = (
+            tangent_2_north * forward_north
+            + tangent_2_east * forward_east
+        )
+
+        if alignment_1 >= alignment_2:
+            passage_north = tangent_1_north
+            passage_east = tangent_1_east
+        else:
+            passage_north = tangent_2_north
+            passage_east = tangent_2_east
+
+        # Yaklaşma ve çıkış hedefleri markerın güvenli
+        # tarafında aynı yanal açıklıkta kalır.
+        approach_north = (
+            safe_north * self.safe_clearance_m
+            - passage_north * self.approach_distance_m
+        )
+
+        approach_east = (
+            safe_east * self.safe_clearance_m
+            - passage_east * self.approach_distance_m
+        )
+
+        exit_north = (
+            safe_north * self.safe_clearance_m
+            + passage_north * self.exit_distance_m
+        )
+
+        exit_east = (
+            safe_east * self.safe_clearance_m
+            + passage_east * self.exit_distance_m
+        )
+
+        approach_lat, approach_lon = self.offset_gps(
+            marker_lat,
+            marker_lon,
+            approach_north,
+            approach_east
+        )
+
+        exit_lat, exit_lon = self.offset_gps(
+            marker_lat,
+            marker_lon,
+            exit_north,
+            exit_east
+        )
+
+        self.marker_position = (
+            marker_lat,
+            marker_lon
+        )
+
+        self.approach_target = (
+            approach_lat,
+            approach_lon
+        )
+
+        self.exit_target = (
+            exit_lat,
+            exit_lon
+        )
+
+        self.current_target = self.approach_target
+
+        self.planned_marker = self.cardinal_marker
+        self.plan_locked = True
+        self.phase = 'APPROACH'
+
+        self.set_state('PLAN_READY')
+
+        self.get_logger().info(
+            'Task 1 cardinal passage plan locked.'
+        )
+
+        self.get_logger().info(
+            f'Marker: {self.planned_marker.upper()}'
+        )
+
+        self.get_logger().info(
+            f'Marker GPS: '
+            f'{marker_lat:.8f}, {marker_lon:.8f}'
+        )
+
+        self.get_logger().info(
+            f'Approach GPS: '
+            f'{approach_lat:.8f}, {approach_lon:.8f}'
+        )
+
+        self.get_logger().info(
+            f'Exit GPS: '
+            f'{exit_lat:.8f}, {exit_lon:.8f}'
+        )
+
+    # =========================================================
+    # Kilitlenmiş planın uygulanması
+    # =========================================================
+    def handle_locked_plan(self):
+        if not self.control_enabled:
+            self.current_target = self.approach_target
+            self.set_state('PLAN_READY_DRY_RUN')
+            return
+
+        if self.abort_latched:
+            self.set_state(
+                'ABORTED_' + (
+                    self.safety_reason
+                    if self.safety_reason
+                    else 'MODE_CHANGE'
+                )
+            )
+            return
+
+        if not self.fcu_state.connected:
+            if self.guidance_engaged:
+                self.trigger_safety_stop('FCU_LOST')
+            else:
+                self.set_state('WAIT_FCU')
+            return
+
+        if not self.is_fresh(
+            self.gps_stamp,
+            self.gps_timeout_sec
+        ):
+            if self.guidance_engaged:
+                self.trigger_safety_stop('GPS_LOST')
+            else:
+                self.set_state('WAIT_GPS')
+            return
+
+        # COMPLETE işlemi supervisor kapısından önce yapılır.
+        # Guidance tamamlandığında GUIDED -> AUTO dönüşüne izin
+        # verilmesi gerekir.
+        if self.phase == 'COMPLETE':
+            self.handle_complete_phase()
+            return
+
+        if not self.fcu_state.armed:
+            self.set_state('WAIT_ARMED')
+            return
+
+        if not self.supervisor_allows_takeover():
+            if self.guidance_engaged:
+                self.trigger_safety_stop(
+                    'SUPERVISOR_PERMISSION_LOST'
+                )
+            else:
+                self.set_state(
+                    'WAIT_SUPERVISOR_RUNNING'
+                )
+            return
+
+        # Guidance yalnızca AUTO görevinden devralınır.
+        if not self.guidance_engaged:
+            if self.fcu_state.mode == 'GUIDED':
+                self.guidance_engaged = True
+
+                self.get_logger().info(
+                    'GUIDED mode confirmed.'
+                )
+
+            elif self.fcu_state.mode == 'AUTO':
+                self.set_state('REQUESTING_GUIDED')
+                self.request_mode('GUIDED')
+                return
+
+            else:
+                self.set_state('WAIT_AUTO_MODE')
+                return
+
+        if self.fcu_state.mode != 'GUIDED':
+            self.trigger_safety_stop('MODE_CHANGE')
+            return
+
+        if self.phase == 'APPROACH':
+            self.current_target = self.approach_target
+            self.set_state('GUIDING_APPROACH')
+
+        elif self.phase == 'EXIT':
+            self.current_target = self.exit_target
+            self.set_state('GUIDING_EXIT')
+
+        else:
+            self.trigger_safety_stop('INVALID_PHASE')
+            return
+
+        self.publish_global_setpoint(
+            self.current_target
+        )
+
+        target_distance = self.distance_between_gps(
+            self.gps.latitude,
+            self.gps.longitude,
+            self.current_target[0],
+            self.current_target[1]
+        )
+
+        if target_distance <= self.reach_radius_m:
+            if self.phase == 'APPROACH':
+                self.phase = 'EXIT'
+                self.current_target = self.exit_target
+
+                self.get_logger().info(
+                    'Approach target reached. '
+                    'Switching to exit target.'
+                )
+
+            elif self.phase == 'EXIT':
+                self.phase = 'COMPLETE'
+                self.complete_time = self.now_seconds()
+
+                self.get_logger().info(
+                    'Cardinal marker passage completed.'
+                )
+
+    def handle_complete_phase(self):
+        self.current_target = self.exit_target
+
+        if not self.resume_auto:
+            self.set_state('COMPLETE')
+            return
+
+        # Kaçınma GUIDED'da tamamlandıysa önce AUTO'ya dön.
+        if self.fcu_state.mode == 'GUIDED':
+            self.set_state('RETURNING_AUTO')
+            self.request_mode('AUTO')
+            return
+
+        # AUTO dışında bir moda operatör geçmiş olabilir.
+        # Bu durumda modu zorlamadan yalnız eski planı temizle.
+        if self.fcu_state.mode not in ('AUTO', ''):
+            self.set_state('COMPLETE_MANUAL_OVERRIDE')
+        else:
+            self.set_state('WAIT_MARKER_CLEAR')
+
+        # Aynı cardinal hâlâ görünüyorsa yeniden tetikleme.
+        if self.cardinal_active:
+            self.cardinal_clear_since = None
+            self.set_state('WAIT_MARKER_CLEAR')
+            return
+
+        # Cardinal ilk kez kaybolduğunda süreyi başlat.
+        if self.cardinal_clear_since is None:
+            self.cardinal_clear_since = self.now_seconds()
+            self.set_state('WAIT_MARKER_CLEAR')
+            return
+
+        clear_age = (
+            self.now_seconds()
+            - self.cardinal_clear_since
+        )
+
+        if clear_age < self.rearm_after_sec:
+            self.set_state('WAIT_MARKER_CLEAR')
+            return
+
+        self.get_logger().info(
+            'Cardinal continuously clear. '
+            'Guidance rearmed for next marker.'
+        )
+
+        self.reset_plan()
+
+    # =========================================================
+    # MAVROS
+    # =========================================================
+    def publish_global_setpoint(self, target):
+        if not self.control_enabled:
+            return
+
+        msg = GlobalPositionTarget()
+
+        msg.header.stamp = (
+            self.get_clock().now().to_msg()
+        )
+
+        msg.header.frame_id = 'wgs84'
+
+        # MAV_FRAME_GLOBAL_RELATIVE_ALT_INT
+        msg.coordinate_frame = 6
+
+        # Yalnızca latitude ve longitude kullan.
+        # Hız, ivme, altitude, yaw ve yaw-rate yok sayılır.
+        msg.type_mask = 3580
+
+        msg.latitude = float(target[0])
+        msg.longitude = float(target[1])
+        msg.altitude = 0.0
+
+        self.global_setpoint_pub.publish(msg)
+
+    def request_mode(self, mode_name):
+        now = self.now_seconds()
+
+        if self.mode_request_pending:
+            return
+
+        if (
+            now - self.last_mode_request_time
+        ) < 2.0:
+            return
+
+        if not self.set_mode_client.service_is_ready():
+            self.set_state('WAIT_SET_MODE_SERVICE')
+            return
+
+        request = SetMode.Request()
+        request.base_mode = 0
+        request.custom_mode = mode_name
+
+        self.mode_request_pending = True
+        self.requested_mode = mode_name
+        self.last_mode_request_time = now
+
+        future = self.set_mode_client.call_async(
+            request
+        )
+
+        future.add_done_callback(
+            self.mode_response_callback
+        )
+
+    def mode_response_callback(self, future):
+        self.mode_request_pending = False
+
+        try:
+            response = future.result()
+
+            if response.mode_sent:
+                self.get_logger().info(
+                    f'Mode request sent: '
+                    f'{self.requested_mode}'
+                )
+            else:
+                self.get_logger().warning(
+                    f'Mode request rejected: '
+                    f'{self.requested_mode}'
+                )
+
+        except Exception as error:
+            self.get_logger().error(
+                f'SetMode service error: {error}'
+            )
+
+    # =========================================================
+    # Çıktılar
+    # =========================================================
+    def publish_outputs(self):
+        state_msg = String()
+        state_msg.data = self.state
+        self.state_pub.publish(state_msg)
+
+        ready_msg = Bool()
+        ready_msg.data = self.plan_locked
+        self.plan_ready_pub.publish(ready_msg)
+
+        if self.marker_position is not None:
+            self.publish_navsat(
+                self.marker_position_pub,
+                self.marker_position
+            )
+
+        if self.approach_target is not None:
+            self.publish_navsat(
+                self.approach_target_pub,
+                self.approach_target
+            )
+
+        if self.exit_target is not None:
+            self.publish_navsat(
+                self.exit_target_pub,
+                self.exit_target
+            )
+
+        if self.current_target is not None:
+            self.publish_navsat(
+                self.current_target_pub,
+                self.current_target
+            )
+
+        current_distance = None
+
+        if (
+            self.current_target is not None
+            and self.gps is not None
+            and math.isfinite(self.gps.latitude)
+            and math.isfinite(self.gps.longitude)
+        ):
+            current_distance = self.distance_between_gps(
+                self.gps.latitude,
+                self.gps.longitude,
+                self.current_target[0],
+                self.current_target[1]
+            )
+
+        status = {
+            'state': self.state,
+            'phase': self.phase,
+            'control_enabled': self.control_enabled,
+            'require_supervisor_running': (
+                self.require_supervisor_running
+            ),
+            'supervisor_state': self.supervisor_state,
+            'supervisor_fresh': (
+                self.supervisor_is_fresh()
+            ),
+            'safety_mode': self.safety_mode,
+            'safety_reason': (
+                self.safety_reason
+                if self.safety_reason
+                else None
+            ),
+            'plan_locked': self.plan_locked,
+            'samples': len(self.samples),
+            'required_samples': self.plan_sample_count,
+            'detected_marker': self.cardinal_marker,
+            'planned_marker': self.planned_marker,
+            'target_distance_m': self.finite_or_none(
+                self.target_distance_m
+            ),
+            'heading_deg': self.finite_or_none(
+                self.heading_deg
+            ),
+            'offset_x': self.cardinal_offset_x,
+            'fcu_connected': bool(
+                self.fcu_state.connected
+            ),
+            'armed': bool(self.fcu_state.armed),
+            'mode': self.fcu_state.mode,
+            'distance_to_guidance_target_m':
+                self.finite_or_none(
+                    current_distance
+                ),
+            'marker_position':
+                self.position_to_json(
+                    self.marker_position
+                ),
+            'approach_target':
+                self.position_to_json(
+                    self.approach_target
+                ),
+            'exit_target':
+                self.position_to_json(
+                    self.exit_target
+                ),
+        }
+
+        status_msg = String()
+        status_msg.data = json.dumps(
+            status,
+            ensure_ascii=False
+        )
+
+        self.status_pub.publish(status_msg)
+
+    def publish_navsat(self, publisher, position):
+        msg = NavSatFix()
+
+        msg.header.stamp = (
+            self.get_clock().now().to_msg()
+        )
+
+        msg.header.frame_id = 'wgs84'
+
+        msg.latitude = float(position[0])
+        msg.longitude = float(position[1])
+
+        if (
+            self.gps is not None
+            and math.isfinite(self.gps.altitude)
+        ):
+            msg.altitude = float(self.gps.altitude)
+        else:
+            msg.altitude = 0.0
+
+        publisher.publish(msg)
+
+    # =========================================================
+    # Reset
+    # =========================================================
+    def reset_callback(self, request, response):
+        del request
+
+        if (
+            self.control_enabled
+            and self.fcu_state.connected
+            and self.fcu_state.mode == 'GUIDED'
+            and self.resume_auto
+        ):
+            self.request_mode('AUTO')
+
+        self.reset_plan()
+
+        response.success = True
+        response.message = (
+            'Task 1 guidance plan reset.'
+        )
+
+        return response
+
+    def reset_plan(self):
+        self.clear_samples()
+
+        self.plan_locked = False
+        self.planned_marker = 'none'
+
+        self.marker_position = None
+        self.approach_target = None
+        self.exit_target = None
+        self.current_target = None
+
+        self.phase = 'NONE'
+
+        self.guidance_engaged = False
+        self.abort_latched = False
+        self.safety_reason = ''
+        self.complete_time = None
+        self.cardinal_clear_since = None
+
+        self.set_state('SEARCH_MARKER')
+
+    def clear_samples(self):
+        self.samples.clear()
+        self.sample_marker = 'none'
+        self.last_collected_distance_sequence = -1
+
+    # =========================================================
+    # Matematik yardımcıları
+    # =========================================================
+    def offset_gps(
+        self,
+        latitude_deg,
+        longitude_deg,
+        north_m,
+        east_m
+    ):
+        latitude_rad = math.radians(
+            latitude_deg
+        )
+
+        delta_lat = north_m / EARTH_RADIUS_M
+
+        cos_lat = math.cos(latitude_rad)
+
+        if abs(cos_lat) < 1e-9:
+            cos_lat = 1e-9
+
+        delta_lon = (
+            east_m
+            / (EARTH_RADIUS_M * cos_lat)
+        )
+
+        new_latitude = (
+            latitude_deg
+            + math.degrees(delta_lat)
+        )
+
+        new_longitude = (
+            longitude_deg
+            + math.degrees(delta_lon)
+        )
+
+        return new_latitude, new_longitude
+
+    def distance_between_gps(
+        self,
+        lat1_deg,
+        lon1_deg,
+        lat2_deg,
+        lon2_deg
+    ):
+        lat1 = math.radians(lat1_deg)
+        lon1 = math.radians(lon1_deg)
+
+        lat2 = math.radians(lat2_deg)
+        lon2 = math.radians(lon2_deg)
+
+        delta_lat = lat2 - lat1
+        delta_lon = lon2 - lon1
+
+        a = (
+            math.sin(delta_lat / 2.0) ** 2
+            + math.cos(lat1)
+            * math.cos(lat2)
+            * math.sin(delta_lon / 2.0) ** 2
+        )
+
+        c = 2.0 * math.atan2(
+            math.sqrt(a),
+            math.sqrt(max(0.0, 1.0 - a))
+        )
+
+        return EARTH_RADIUS_M * c
+
+    def circular_mean_degrees(self, values):
+        values = list(values)
+
+        sin_sum = sum(
+            math.sin(math.radians(value))
+            for value in values
+        )
+
+        cos_sum = sum(
+            math.cos(math.radians(value))
+            for value in values
+        )
+
+        mean = math.degrees(
+            math.atan2(sin_sum, cos_sum)
+        )
+
+        return mean % 360.0
+
+    # =========================================================
+    # Genel yardımcılar
+    # =========================================================
+    def now_seconds(self):
+        return (
+            self.get_clock().now().nanoseconds
+            / 1_000_000_000.0
+        )
+
+    def is_fresh(self, stamp, timeout_sec):
+        if stamp is None:
+            return False
+
+        return (
+            self.now_seconds() - stamp
+        ) <= timeout_sec
+
+    def set_state(self, new_state):
+        if new_state == self.state:
+            return
+
+        old_state = self.state
+        self.state = new_state
+
+        self.get_logger().info(
+            f'State: {old_state} -> {new_state}'
+        )
+
+    @staticmethod
+    def finite_or_none(value):
+        if value is None:
+            return None
+
+        if not math.isfinite(value):
+            return None
+
+        return round(float(value), 3)
+
+    @staticmethod
+    def position_to_json(position):
+        if position is None:
+            return None
+
+        return {
+            'latitude': round(
+                float(position[0]),
+                8
+            ),
+            'longitude': round(
+                float(position[1]),
+                8
+            ),
+        }
+
+
+def main(args=None):
+    rclpy.init(args=args)
+
+    node = Task1GuidanceNode()
+
+    try:
+        rclpy.spin(node)
+
+    except KeyboardInterrupt:
+        pass
+
+    finally:
+        node.destroy_node()
+
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,167 @@
+import os
+from pathlib import Path
+
+from launch import LaunchDescription
+from launch.actions import IncludeLaunchDescription, LogInfo, TimerAction
+from launch.launch_description_sources import (
+    AnyLaunchDescriptionSource,
+    PythonLaunchDescriptionSource,
+)
+from launch_ros.actions import Node
+from ament_index_python.packages import get_package_share_directory
+
+
+def generate_launch_description():
+    home = Path.home()
+
+    mavros_launch_file = os.path.join(
+        get_package_share_directory('mavros'),
+        'launch',
+        'apm.launch',
+    )
+
+    zed_launch_file = os.path.join(
+        get_package_share_directory('zed_wrapper'),
+        'launch',
+        'zed_camera.launch.py',
+    )
+
+    mavros = IncludeLaunchDescription(
+        AnyLaunchDescriptionSource(mavros_launch_file),
+        launch_arguments={
+            'fcu_url': (
+                'serial:///dev/serial/by-id/'
+                'usb-FTDI_FT232R_USB_UART_A50285BI-if00-port0:115200'
+            ),
+        }.items(),
+    )
+
+    zed = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(zed_launch_file),
+        launch_arguments={
+            'camera_model': 'zed2i',
+        }.items(),
+    )
+
+    task_supervisor = Node(
+        package='gelidonya_mission',
+        executable='task_supervisor_node',
+        name='task_supervisor_node',
+        output='screen',
+        emulate_tty=True,
+        parameters=[{
+            'task_name': 'TASK1',
+            'fcu_timeout_sec': 2.0,
+        }],
+    )
+
+    yolo_perception = Node(
+        package='gelidonya_perception',
+        executable='yolo_perception_node',
+        name='yolo_perception_node',
+        output='screen',
+        emulate_tty=True,
+        parameters=[{
+            'model_path': str(home / 'Downloads' / 'best.pt'),
+            'image_topic': '/zed/zed_node/rgb/color/rect/image',
+            'confidence': 0.45,
+            'image_size': 640,
+            'inference_fps': 10.0,
+            'device': '0',
+            'use_half': True,
+            'publish_annotated': True,
+        }],
+    )
+
+    zed_distance = Node(
+        package='gelidonya_sensors',
+        executable='zed_distance_node',
+        name='zed_distance_node',
+        output='screen',
+        emulate_tty=True,
+    )
+
+    cardinal_tracker = Node(
+        package='gelidonya_cardinal',
+        executable='cardinal_tracker_node',
+        name='cardinal_tracker_node',
+        output='screen',
+        emulate_tty=True,
+        parameters=[{
+            'confirm_time_sec': 0.5,
+            'lost_timeout_sec': 1.0,
+            'raw_timeout_sec': 0.75,
+            'offset_window': 5,
+            'require_supervisor_running': False,
+        }],
+    )
+
+    task1_guidance = Node(
+        package='gelidonya_mission',
+        executable='task1_guidance_node',
+        name='task1_guidance_node',
+        output='screen',
+        emulate_tty=True,
+        parameters=[{
+            'camera_hfov_deg': 110.0,
+            'safe_clearance_m': 1.5,
+            'approach_distance_m': 1.5,
+            'exit_distance_m': 3.0,
+            'minimum_target_distance_m': 0.5,
+            'maximum_target_distance_m': 6.0,
+            'plan_sample_count': 2,
+            'input_timeout_sec': 2.5,
+            'gps_timeout_sec': 3.0,
+            'reach_radius_m': 1.0,
+            'publish_hz': 5.0,
+
+            # İlk entegrasyon testinde kesinlikle hareket komutu gönderme.
+            'control_enabled': False,
+            'resume_auto': True,
+            'rearm_after_sec': 2.5,
+        }],
+        remappings=[
+            ('/cardinal/active', '/cardinal/confirmed'),
+            ('/cardinal/marker', '/cardinal/class'),
+
+            # GEÇİCİ: zed_distance_node merkez ROI mesafesi.
+            # Su testinden önce hedef bbox mesafesiyle değiştirilecek.
+            ('/target_distance', '/target_distance'),
+        ],
+    )
+
+    return LaunchDescription([
+        LogInfo(msg='Starting NJORD Task 1 CURRENT BASELINE (DRY RUN)...'),
+        mavros,
+        zed,
+        task_supervisor,
+
+        TimerAction(
+            period=8.0,
+            actions=[
+                LogInfo(msg='Starting YOLO perception...'),
+                yolo_perception,
+            ],
+        ),
+        TimerAction(
+            period=9.0,
+            actions=[
+                LogInfo(msg='Starting ZED distance...'),
+                zed_distance,
+            ],
+        ),
+        TimerAction(
+            period=10.0,
+            actions=[
+                LogInfo(msg='Starting cardinal tracker...'),
+                cardinal_tracker,
+            ],
+        ),
+        TimerAction(
+            period=11.0,
+            actions=[
+                LogInfo(msg='Starting Task 1 guidance in DRY-RUN mode...'),
+                task1_guidance,
+            ],
+        ),
+    ])

@@ -1,0 +1,31 @@
+# ROS 2 build artifacts
+build/
+install/
+log/
+logs/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Data / recordings / models
+*.bag
+*.db3
+*.mcap
+*.mp4
+*.avi
+*.mov
+*.pt
+*.engine
+*.onnx
+*.tar.gz
+*.zip
+
+# Logs & env
+*.log
+.env
+.vscode/
+.idea/
